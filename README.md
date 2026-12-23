@@ -6,6 +6,7 @@
 
 - ✅ **B站** - 稳定解析，秒级响应
 - ✅ **抖音** - 需要安装Chrome浏览器（已内置），支持分享链接解析
+- ✅ **红果短剧/漫剧** - 支持公开分享链接解析；公开源通常仅提供约 30 秒试看
 - ✅ OpenCV AI重建去除水印
 - ✅ 保留原始音频
 - ✅ MP4文件优化，支持流式播放
@@ -62,6 +63,24 @@ curl -X POST http://localhost:3000/api/parse \
   -H "Content-Type: application/json" \
   -d '{"url": "https://www.doubao.com/video-sharing?share_id=xxx", "platform": "doubao"}'
 ```
+
+## 红果短剧/漫剧说明
+
+在 App 内复制短剧或漫剧的分享链接，粘贴到首页并选择「红果短剧/漫剧」或「自动识别」。解析器会从重定向落地页的 `zlink` / `schemeParams` / `report_params` 中提取**分享时正在看的那一集 `vid`**，再换取该集的完整视频；若上游返回 CENC clearkey 加密流，则由 FFmpeg 无损解密（stream copy，不重编码，保持原分辨率与画质）。
+
+- 若链接中没有 `vid` 或取流接口暂时不可用，才降级为分享页默认的「第一集 30 秒试看」，并在结果中明确提示。
+- 可通过环境变量 `HONGGUO_API_BASE` 更换取流网关地址，默认使用公开网关 `https://api.vsaa.cn`。
+- 实测试看帧与完整集均未发现平台水印，右上角是合规内容声明，因此按「原片已保留」处理，不套用抖音/豆包坐标，也不误报为「水印未去除」。
+
+API 示例：
+
+```bash
+curl -X POST http://localhost:3000/api/parse \
+  -H "Content-Type: application/json" \
+  -d '{"url": "红果分享链接", "platform": "hongguo"}'
+```
+
+成功响应会包含 `"platform": "红果"`；若为公开试看，则包含 `"preview": true` 和对应的 `warning`。
 
 ## API接口
 

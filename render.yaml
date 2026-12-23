@@ -1,15 +1,23 @@
+# Render 部署配置（Blueprint / IaC）
+#
+# ⚠️ 重要：plan: free 仅 512MB RAM / 0.1 CPU / 750 实例小时·月。
+# 本项目需要 Chromium + FFmpeg + Python/OpenCV，免费档资源严重不足，
+# 运行时极可能 OOM 崩溃或处理超时。此配置仅供「走通部署流程 / 极小视频测试」。
+# 要稳定运行请升级到 Standard(2GB/1CPU) 或更高档位（见文末说明）。
 services:
   - type: web
     name: video-cleaner
     runtime: docker
-    plan: starter
+    plan: free
     dockerfilePath: ./Dockerfile
-    dockerCommand: node --max-old-space-size=256 server_fast.js
+    dockerCommand: node server_fast.js
     envVars:
       - key: PORT
         value: 3000
       - key: NODE_ENV
         value: production
+      # 免费档总内存仅 512MB；Dockerfile 里写的是 6144(给 8GB 容器用)，
+      # 这里必须覆盖下调，否则 Node 启动时预留内存即触发 OOM。
       - key: NODE_OPTIONS
         value: --max-old-space-size=256
       - key: MAX_PARALLEL
@@ -18,6 +26,7 @@ services:
         value: 1
       - key: BROWSER_IDLE_TIMEOUT
         value: 120000
+      # 不预启动浏览器；但运行时若请求触发「抓取分享页」仍会启动 Chromium，512MB 下会崩。
       - key: PRESTART_BROWSER
         value: false
       - key: PUPPETEER_EXECUTABLE_PATH
@@ -27,10 +36,8 @@ services:
       - key: FFMPEG_THREADS
         value: 1
       - key: MAX_FILE_SIZE_MB
-        value: 200
+        value: 50
       - key: MEMORY_THRESHOLD_MB
         value: 400
-    disk:
-      name: downloads
-      mountPath: /app/downloads
-      sizeGB: 5
+    # 注意：免费档 Web Service 不支持持久磁盘（persistent disk），
+    # 故此处不配置 disk；downloads 写在容器临时文件系统，实例重启后丢失。

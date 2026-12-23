@@ -256,7 +256,15 @@ async function removeWatermarkAIPaint(inputPath, ffmpegPath, platform = 'general
     try {
         log(`[策略] 开始处理 (平台: ${platform})...`);
 
-        // ============ 档位1：OpenCV inpainting，所有平台一律优先尝试 ============
+        // 红果公开试看帧没有可识别的平台水印；右上角“AI制作 纯属虚构 切勿带入”
+        // 是合规内容声明，不能套用豆包/抖音坐标误删画面，也不应把保留原片
+        // 报成“水印未去除”。按“无需处理”返回，界面改为中性提示。
+        if (platform === '红果') {
+            return { success: true, removed: false, skipped: true, method: 'hongguo_preserve',
+                status: 'preserved', notice: '红果公开源未发现平台水印，已保留原始画面' };
+        }
+
+        // ============ 档位1：OpenCV inpainting，其他平台一律优先尝试 ============
         // 不再按「时长>60秒」跳过 OpenCV —— 实测 OpenCV 对长视频只是慢，不是不行。
         let cvReason = 'OpenCV不可用';
         try {

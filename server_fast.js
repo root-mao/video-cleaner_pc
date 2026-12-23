@@ -544,6 +544,255 @@ async function tryAPIsParallel(videoId, originalUrl, resolvedUrl) {
     return null;
 }
 
+const HONGGUO_HOSTS = ['hongguo', 'novelquickapp.com', 'video-animation-share'];
+
+function isHongguoUrl(url) {
+    return HONGGUO_HOSTS.some(host => String(url || '').toLowerCase().includes(host));
+}
+
+function decodeHtmlAttribute(value) {
+    return String(value || '')
+        .replace(/&quot;/g, '"')
+        .replace(/&#0*34;/g, '"')
+        .replace(/&#x0*22;/gi, '"')
+        .replace(/&apos;/g, "'")
+        .replace(/&#0*39;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&');
+}
+
+// 从红果分享页注水的 JSON 中找 series_data；字段可能嵌在不同层级的数组里。
+function findHongguoSeriesData(value, depth = 0) {
+    if (!value || depth > 8) return null;
+    if (Array.isArray(value)) {
+        for (const item of value) {
+            const found = findHongguoSeriesData(item, depth + 1);
+            if (found) return found;
+        }
+        return null;
+    }
+    if (typeof value !== 'object') return null;
+    if (value.series_data && typeof value.series_data === 'object') return value.series_data;
+    for (const key of Object.keys(value)) {
+        if (key === '__proto__' || key === 'constructor') continue;
+        const found = findHongguoSeriesData(value[key], depth + 1);
+        if (found) return found;
+    }
+    return null;
+}
+
+// 从红果落地页的 zlink / schemeParams / report_params 中提取「分享时正在看的那一集」ID。
+// 页面内的 series_data.play_url 只给第一集 30 秒试看，必须用 vid 才能定位对应集。
+function extractHongguoIds(rawUrl, depth = 0) {
+    const ids = { vid: null, videoId: null, seriesId: null, readProgress: null };
+    if (!rawUrl || depth > 4) return ids;
+    let params;
+    try { params = new URL(rawUrl).searchParams; } catch (e) { return ids; }
+    ids.vid = params.get('vid') || params.get('share_toast_vid');
+    ids.videoId = params.get('video_id');
+    ids.seriesId = params.get('video_series_id') || params.get('series_id');
+    ids.readProgress = params.get('read_progress');
+
+    const nested = [];
+    if (params.get('zlink')) nested.push(params.get('zlink'));
+    if (params.get('schemeParams')) nested.push(params.get('schemeParams'));
+    const report = params.get('report_params');
+    if (report) {
+        try {
+            const reportObj = JSON.parse(report);
+            if (reportObj.content_id && !ids.vid) ids.vid = reportObj.content_id;
+            if (reportObj.read_progress) ids.readProgress = reportObj.read_progress;
+        } catch (e) {}
+    }
+    for (const next of nested) {
+        const found = extractHongguoIds(next, depth + 1);
+        ids.vid = ids.vid || found.vid;
+        ids.videoId = ids.videoId || found.videoId;
+        ids.seriesId = ids.seriesId || found.seriesId;
+        ids.readProgress = ids.readProgress || found.readProgress;
+    }
+    return ids;
+}
+
+function parseHongguoHtml(html, pageUrl) {
+    const text = String(html || '');
+    const ids = extractHongguoIds(pageUrl);
+    let seriesData = null;
+    const dataArgs = text.match(/data-fn-args=(?:"([^"]*)"|'([^']*)')/g) || [];
+    for (const attribute of dataArgs) {
+        const raw = attribute.slice(attribute.indexOf('=') + 1).slice(1, -1);
+        try {
+            seriesData = findHongguoSeriesData(JSON.parse(decodeHtmlAttribute(raw)));
+        } catch (e) {}
+        if (seriesData) break;
+    }
+
+    // 部分分享页会直接把 JSON 注水到 window._ROUTER_DATA。
+    if (!seriesData) {
+        const match = text.match(/window\._ROUTER_DATA\s*=\s*([\s\S]*?);\s*<\/script>/);
+        if (match) {
+            try { seriesData = findHongguoSeriesData(JSON.parse(match[1])); } catch (e) {}
+        }
+    }
+    if (!seriesData || typeof seriesData.play_url !== 'string') return null;
+
+    const ogTitle = (text.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']*)["']/i) || [])[1];
+    const titleTag = (text.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1];
+    const title = decodeHtmlAttribute(seriesData.title || ogTitle || titleTag || '红果短剧')
+        .replace(/\s+/g, ' ').trim() || '红果短剧';
+    const durationMatch = seriesData.play_url.match(/[?&]end=(\d+(?:\.\d+)?)/);
+    const startMatch = seriesData.play_url.match(/[?&]start=(\d+(?:\.\d+)?)/);
+    const isPreview = !!(durationMatch && startMatch &&
+        Number(durationMatch[1]) - Number(startMatch[1]) <= 31);
+    return {
+        success: true,
+        title,
+        videoUrl: seriesData.play_url,
+        audioUrl: null,
+        thumbnail: seriesData.cover || null,
+        source: 'hongguo_share',
+        preview: isPreview,
+        duration: durationMatch ? Number(durationMatch[1]) - Number(startMatch ? startMatch[1] : 0) : null,
+        warning: isPreview ? '红果公开分享页仅提供约 30 秒试看，完整剧集需在红果 App 内获取授权' : null,
+        hongguoIds: ids
+    };
+}
+
+// 用分享链接中的 vid 换取「分享时那一集」的完整播放地址。
+// 上游可能返回 CENC clearkey 加密流，此时携带解密密钥交给 FFmpeg stream copy 无损解密。
+async function resolveHongguoEpisode(vid, fallbackResult) {
+    if (!vid) return fallbackResult;
+    const apiBase = process.env.HONGGUO_API_BASE || 'https://api.vsaa.cn';
+    const endpoint = `${apiBase.replace(/\/$/, '')}/api/hongguo/index.php`;
+    try {
+        const res = await axios.get(endpoint, {
+            params: { action: 'play', id: vid, quality: '720' },
+            timeout: 15000,
+            headers: { 'User-Agent': 'Mozilla/5.0' }
+        });
+        const data = res.data && res.data.data;
+        if (!data || !data.url) {
+            log(`[红果] vid=${vid} 未返回播放地址，降级到试看`);
+            return fallbackResult;
+        }
+        let decryptKey = null;
+        if (data.decrypt_type === 'clearkey' && data.decrypt_token) {
+            try {
+                const token = typeof data.decrypt_token === 'string'
+                    ? JSON.parse(data.decrypt_token) : data.decrypt_token;
+                const keyB64 = token && token.keys && token.keys[0] && token.keys[0].k;
+                if (keyB64) {
+                    decryptKey = Buffer.from(keyB64.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('hex');
+                }
+            } catch (e) {
+                log(`[红果] 解析解密密钥失败: ${e.message}`);
+            }
+        }
+        const userAgent = (data.headers && (data.headers['User-Agent'] || data.headers['user-agent'])) || null;
+        log(`[红果] ✓ 通过 vid=${vid} 定位到分享对应集（完整视频${decryptKey ? '，CENC 加密流需无损解密' : ''}）`);
+        return {
+            success: true,
+            title: fallbackResult && fallbackResult.title ? fallbackResult.title : '红果短剧',
+            videoUrl: data.url,
+            audioUrl: null,
+            thumbnail: fallbackResult && fallbackResult.thumbnail ? fallbackResult.thumbnail : null,
+            source: 'hongguo_episode_vid',
+            preview: false,
+            warning: null,
+            episodeVid: vid,
+            decryptKey,
+            userAgent,
+            download: { decryptKey, userAgent }
+        };
+    } catch (e) {
+        log(`[红果] vid=${vid} 取完整集失败: ${e.message}，降级到试看`);
+        return Object.assign({}, fallbackResult, {
+            warning: '未能定位分享所在集，已降级为第一集 30 秒试看，请稍后重试'
+        });
+    }
+}
+
+async function tryHongguoParser(url) {
+    log(`[红果] 开始解析公开分享页: ${url}`);
+    try {
+        const response = await axios.get(url, {
+            timeout: 20000,
+            maxRedirects: 8,
+            responseType: 'text',
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15',
+                'Accept': 'text/html,application/xhtml+xml',
+                'Accept-Language': 'zh-CN,zh;q=0.9'
+            }
+        });
+        const landingUrl = response.request?.res?.responseUrl || url;
+        const parsed = parseHongguoHtml(response.data, landingUrl);
+        if (parsed) {
+            const resolved = await resolveHongguoEpisode(parsed.hongguoIds && parsed.hongguoIds.vid, parsed);
+            log(`[红果] 分享页解析完成: ${resolved.title}${resolved.preview ? '（30秒试看）' : '（分享对应集完整视频）'}`);
+            return resolved;
+        }
+        log('[红果] 分享页未找到 play_url，改用浏览器解析');
+    } catch (e) {
+        log(`[红果] 分享页请求失败: ${e.message}，改用浏览器解析`);
+    }
+
+    let page;
+    const videoRequests = [];
+    try {
+        const browser = await getBrowser();
+        page = await browser.newPage();
+        await page.setUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15');
+        page.on('response', response => {
+            const responseUrl = response.url();
+            if (/^https?:\/\//.test(responseUrl) &&
+                (/novelquickapp\.com|qznovel\.com|byteimg\.com|bytecdn\.cn/i.test(responseUrl)) &&
+                /(?:video|\.mp4|mime_type=video|[?&]start=)/i.test(responseUrl) &&
+                !/\.(?:js|css|png|jpe?g|webp)(?:\?|$)/i.test(responseUrl)) {
+                videoRequests.push(responseUrl);
+            }
+        });
+        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        const extracted = await page.evaluate(() => {
+            const html = document.documentElement.innerHTML;
+            const routerMatch = html.match(/data-fn-args="([^"]*)"/);
+            const videos = Array.from(document.querySelectorAll('video')).map(v => v.currentSrc || v.src).filter(Boolean);
+            return { html, videos, title: document.title };
+        });
+        // Node 侧复用同一套 JSON 解析，避免浏览器里重复实现转义逻辑。
+        const ids = extractHongguoIds(page.url());
+        const fallback = (videoRequests.length ? {
+            success: true,
+            title: extracted.title || '红果短剧',
+            videoUrl: videoRequests[videoRequests.length - 1],
+            audioUrl: null,
+            source: 'hongguo_browser_network',
+            preview: true,
+            warning: '公开链接可能仅提供试看；完整剧集需在红果 App 内获取授权'
+        } : null) || (extracted.videos.length ? {
+            success: true,
+            title: extracted.title || '红果短剧',
+            videoUrl: extracted.videos[0],
+            audioUrl: null,
+            source: 'hongguo_video_element',
+            preview: true,
+            warning: '公开链接可能仅提供试看；完整剧集需在红果 App 内获取授权'
+        } : null);
+        const parsed = parseHongguoHtml(extracted.html, page.url()) || fallback;
+        if (!parsed) return null;
+        const resolved = await resolveHongguoEpisode(ids.vid || (parsed.hongguoIds && parsed.hongguoIds.vid), parsed);
+        log(`[红果] 浏览器解析成功: ${resolved.title}${resolved.preview ? '（30秒试看）' : '（分享对应集完整视频）'}`);
+        return resolved;
+    } catch (e) {
+        log(`[红果] 浏览器解析失败: ${e.message}`);
+        return null;
+    } finally {
+        try { if (page) await page.close(); } catch (e) {}
+        releaseBrowser();
+    }
+}
+
 async function tryDirectPuppeteer(url) {
     log('尝试直接解析抖音页面...');
 
@@ -1068,8 +1317,16 @@ async function tryPuppeteer(url) {
 
     const isBilibili = url.includes('bilibili') || url.includes('b23.tv');
     const isDoubao = url.includes('doubao') || url.includes('v.doubao');
+    const isHongguo = isHongguoUrl(url);
 
-    // 对所有平台使用统一的通用解析器（豆包方法）
+    if (isHongguo) {
+        const hongguoResult = await tryHongguoParser(url);
+        if (hongguoResult) return hongguoResult;
+        log('[红果] 所有公开解析方法均失败；完整剧集需使用 App 授权链接');
+        return null;
+    }
+
+    // 对其他平台使用统一的通用解析器（豆包方法）
     // 豆包和抖音、B站都是字节跳动/Aweme技术，共享相似的链接结构
     if (isDoubao) {
         try {
@@ -1323,20 +1580,24 @@ function packFinalResult(finalFilePath, finalFilename, wmResult, wmMs = 0) {
         log(`取最终文件大小失败: ${e.message}`);
     }
     const removed = !!(wmResult && wmResult.removed);
+    const watermarkStatus = removed ? 'removed'
+        : ((wmResult && wmResult.status === 'preserved') ? 'preserved' : 'failed');
     return {
         success: true,
         filePath: finalFilePath,
         filename: finalFilename,
         fileSize,
         watermarkRemoved: removed,
+        watermarkStatus,
         watermarkMethod: (wmResult && wmResult.method) || null,
-        watermarkWarning: removed ? null : ((wmResult && wmResult.error) || '水印未去除'),
+        watermarkWarning: watermarkStatus === 'failed' ? ((wmResult && wmResult.error) || '水印未去除') : null,
+        watermarkNotice: watermarkStatus === 'preserved' ? ((wmResult && wmResult.notice) || '已保留原始画面') : null,
         // OpenCV inpaint 约 2.6fps，长视频可能跑十几分钟，耗时对前端展示很重要
         watermarkDurationMs: removed ? wmMs : 0
     };
 }
 
-async function downloadVideo(videoUrl, title, audioUrl = null, platform = 'general', taskId) {
+async function downloadVideo(videoUrl, title, audioUrl = null, platform = 'general', taskId, downloadOptions = {}) {
     // 接口已经被总超时判死，别再启动下载这种长活
     if (taskId && isTaskAborted(taskId)) {
         log('[下载] 任务已终止，跳过下载');
@@ -1345,7 +1606,10 @@ async function downloadVideo(videoUrl, title, audioUrl = null, platform = 'gener
     try {
         setTaskStage(taskId, 'download', '正在下载视频');
         let referer = 'https://www.douyin.com/';
-        if (videoUrl.includes('bilivideo') || videoUrl.includes('bilibili')) {
+        if (platform === '红果') {
+            // 红果公开 CDN 直链不依赖 Referer，发送豆包/抖音来源反而可能被拒绝。
+            referer = '';
+        } else if (videoUrl.includes('bilivideo') || videoUrl.includes('bilibili')) {
             referer = 'https://www.bilibili.com/';
         } else if (videoUrl.includes('doubao') || platform === '豆包') {
             // 豆包是字节跳动产品，尝试多个referer
@@ -1382,8 +1646,24 @@ async function downloadVideo(videoUrl, title, audioUrl = null, platform = 'gener
             validAudioUrl = null;
         }
         
-        // 如果是B站.m4s文件且FFmpeg可用，下载并正确封装
-        if (isBilibili && isM4s && ffmpegPath) {
+        // 红果分享对应集：CENC clearkey 加密流，FFmpeg 解密后直接 stream copy，
+        // 不重编码，保留原分辨率和画质。
+        if (downloadOptions.decryptKey) {
+            if (!ffmpegPath) {
+                return { success: false, error: '缺少 FFmpeg，无法解密红果加密视频流' };
+            }
+            log(`[红果] 正在无损解密并下载分享对应集: ${videoUrl.substring(0, 80)}...`);
+            const args = ['-y', '-decryption_key', String(downloadOptions.decryptKey).trim()];
+            if (downloadOptions.userAgent) args.push('-user_agent', downloadOptions.userAgent);
+            args.push('-i', videoUrl, '-map', '0:v:0', '-map', '0:a:0?',
+                '-c', 'copy', '-movflags', '+faststart', finalFilePath);
+            await spawnFfmpeg(ffmpegPath, args, 600000, taskId);
+            if (!fs.existsSync(finalFilePath) || fs.statSync(finalFilePath).size < 100000) {
+                safeUnlink(finalFilePath);
+                return { success: false, error: '红果加密视频解密下载失败或文件过小' };
+            }
+            log(`[红果] 对应集下载完成: ${fs.statSync(finalFilePath).size} bytes`);
+        } else if (isBilibili && isM4s && ffmpegPath) {
             log('处理B站DASH格式视频...');
             
             // 下载视频
@@ -1714,7 +1994,9 @@ async function downloadVideo(videoUrl, title, audioUrl = null, platform = 'gener
 async function getVideoSize(videoUrl) {
     try {
         let referer = 'https://www.douyin.com/';
-        if (videoUrl.includes('bilivideo') || videoUrl.includes('bilibili')) {
+        if (/qznovel\.com|novelquickapp\.com|byteimg\.com|bytecdn\.cn/i.test(videoUrl)) {
+            referer = '';
+        } else if (videoUrl.includes('bilivideo') || videoUrl.includes('bilibili')) {
             referer = 'https://www.bilibili.com/';
         } else if (videoUrl.includes('doubao')) {
             referer = 'https://www.doubao.com/';
@@ -1745,6 +2027,7 @@ function detectPlatform(url) {
     if (url.includes('douyin') || url.includes('v.douyin')) return '抖音';
     if (url.includes('bilibili') || url.includes('b23.tv')) return 'B站';
     if (url.includes('doubao') || url.includes('v.doubao')) return '豆包';
+    if (isHongguoUrl(url)) return '红果';
     return '未知';
 }
 
@@ -1898,7 +2181,11 @@ app.post('/api/parse', async (req, res) => {
 
         // 抖音 / 自动识别：先用第三方 API（无浏览器依赖、更快），没命中再退回浏览器解析；
         // 其余平台（B站、快手、豆包）没有可用 API，直接走浏览器解析。
-        if (platform === 'douyin' || platform === 'auto') {
+        if (isHongguoUrl(url)) {
+            // 红果走专用公开分享页解析，不把链接发给抖音第三方接口。
+            setTaskStage(taskId, 'resolve', '正在解析红果公开分享页');
+            result = await tryPuppeteer(resolvedUrl);
+        } else if (platform === 'douyin' || platform === 'auto') {
             result = await tryAPIsParallel(null, url, resolvedUrl);
             setTaskStage(taskId, 'resolve', result ? '已获取视频地址（第三方接口）' : '第三方接口未命中，改用浏览器解析');
             if (!result) {
@@ -1919,7 +2206,7 @@ app.post('/api/parse', async (req, res) => {
         if (result) {
             setTaskStage(taskId, 'download', '正在下载视频');
             const platformType = detectPlatform(url);
-            const downloadResult = await downloadVideo(result.videoUrl, result.title, result.audioUrl, platformType, taskId);
+            const downloadResult = await downloadVideo(result.videoUrl, result.title, result.audioUrl, platformType, taskId, result.download || {});
             if (downloadResult.success) {
                 const parseDuration = Math.floor((Date.now() - startTime) / 1000);
                 log(`解析完成! 解析耗时: ${parseDuration}s, 文件: ${downloadResult.filename}`);
@@ -1940,9 +2227,14 @@ app.post('/api/parse', async (req, res) => {
                     parseDuration,
                     // 去水印结果如实透传：前端据此渲染「已去除 / 未去除」与所用方法
                     watermarkRemoved: !!downloadResult.watermarkRemoved,
+                    watermarkStatus: downloadResult.watermarkStatus || (downloadResult.watermarkRemoved ? 'removed' : 'failed'),
                     watermarkMethod: downloadResult.watermarkMethod || null,
                     watermarkWarning: downloadResult.watermarkWarning || null,
-                    watermarkDurationMs: downloadResult.watermarkDurationMs || 0
+                    watermarkNotice: downloadResult.watermarkNotice || null,
+                    watermarkDurationMs: downloadResult.watermarkDurationMs || 0,
+                    preview: !!result.preview,
+                    episodeVid: result.episodeVid || null,
+                    warning: result.warning || null
                 });
             } else {
                 log(`下载失败: ${downloadResult.error}`);

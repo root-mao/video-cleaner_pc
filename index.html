@@ -562,7 +562,7 @@
     <div class="container">
         <div class="header">
             <h1>🎬 视频去水印工具 <span class="auto-badge">AI自动化</span></h1>
-            <p>解析抖音、B站、豆包等平台视频，在线预览去水印效果，需要时再一键保存</p>
+            <p>解析抖音、B站、豆包、红果短剧/漫剧等平台视频，在线预览，需要时再一键保存</p>
         </div>
 
         <div class="status-bar">
@@ -595,6 +595,9 @@
                 </button>
                 <button class="platform-btn" data-platform="doubao">
                     <span>🎯</span> 豆包
+                </button>
+                <button class="platform-btn" data-platform="hongguo">
+                    <span>🎭</span> 红果短剧/漫剧
                 </button>
             </div>
 
@@ -691,7 +694,7 @@
             <ul>
                 <li>
                     <span class="step-number">1</span>
-                    <span>复制视频分享链接（支持抖音、B站、豆包等平台）</span>
+                    <span>复制视频分享链接（支持抖音、B站、豆包、红果短剧/漫剧等平台）</span>
                 </li>
                 <li>
                     <span class="step-number">2</span>
@@ -714,7 +717,10 @@
             <div style="margin-top: 20px; padding: 15px; background: rgba(124, 58, 237, 0.1); border-radius: 12px;">
                 <h4 style="color: #a855f7; margin-bottom: 10px;">💡 支持的平台</h4>
                 <p style="color: rgba(255, 255, 255, 0.8); font-size: 0.95rem;">
-                    抖音短视频 · B站哔哩哔哩 · 豆包
+                    抖音短视频 · B站哔哩哔哩 · 豆包 · 红果短剧/漫剧
+                </p>
+                <p style="color: rgba(255, 255, 255, 0.6); font-size: 0.85rem; margin-top: 8px;">
+                    红果请复制 App 中正在观看那一集的分享链接，解析时会按链接定位到对应集数；若链接未携带集数信息，将降级为公开试看片段。
                 </p>
             </div>
 
@@ -813,7 +819,9 @@
                 /https?:\/\/b23\.tv\/[a-zA-Z0-9]+/,
                 /https?:\/\/www\.bilibili\.com\/video\/[a-zA-Z0-9]+/,
                 /https?:\/\/v\.kuaishou\.com\/[a-zA-Z0-9]+/,
-                /https?:\/\/www\.kuaishou\.com\/video\/\d+/
+                /https?:\/\/www\.kuaishou\.com\/video\/\d+/,
+                /https?:\/\/[^/]*novelquickapp\.com\/s\/[a-zA-Z0-9_-]+/,
+                /https?:\/\/[^/]*hongguo[^/]*\/[^\s]*/
             ];
 
             for (var i = 0; i < urlPatterns.length; i++) {
@@ -1011,19 +1019,32 @@
             // 服务端给的文件大小；视频元数据加载成功后会补上真实时长
             els.videoDuration.textContent = formatSize(data.fileSize);
 
-            // 去水印结果如实展示：成功=绿徽标，失败=橙徽标+具体原因
+            // 区分三种结果：已去水印 / 无需去水印（保留原片）/ 去水印失败
             var wmRemoved = !!data.watermarkRemoved;
-            els.wmBadge.textContent = wmRemoved ? '✅ 水印已去除' : '⚠️ 水印未去除';
-            els.wmBadge.className = 'wm-badge ' + (wmRemoved ? 'ok' : 'fail');
+            var wmStatus = data.watermarkStatus || (wmRemoved ? 'removed'
+                : (data.downloadUrl ? 'failed' : 'none'));
+            var notices = [];
 
-            if (wmRemoved) {
-                els.wmWarning.style.display = 'none';
-            } else {
-                els.wmWarning.style.display = 'block';
-                // 处理细节（OpenCV/FFmpeg 原因）不外露，页面只给一句人话
+            if (wmStatus === 'preserved') {
+                els.wmBadge.textContent = 'ℹ️ 原片已保留';
+                els.wmBadge.className = 'wm-badge ok';
+                notices.push('ℹ️ ' + (data.watermarkNotice || '未发现平台水印，已保留原始画面'));
+            } else if (wmStatus === 'failed') {
+                els.wmBadge.textContent = '⚠️ 水印未去除';
+                els.wmBadge.className = 'wm-badge fail';
                 if (data.watermarkWarning) console.info('[去水印原因]', data.watermarkWarning);
-                els.wmWarning.textContent = '⚠️ 水印未去除，文件已原样保存';
+                notices.push('⚠️ 水印未去除，文件已原样保存');
+            } else if (wmRemoved) {
+                els.wmBadge.textContent = '✅ 水印已去除';
+                els.wmBadge.className = 'wm-badge ok';
+            } else {
+                els.wmBadge.textContent = 'ℹ️ 未执行去水印';
+                els.wmBadge.className = 'wm-badge ok';
             }
+
+            if (data.warning) notices.push('⚠️ ' + data.warning);
+            els.wmWarning.style.display = notices.length ? 'block' : 'none';
+            els.wmWarning.textContent = notices.join('；');
 
             var videoPreview = els.videoPreview;
             var previewSrc = showPreviewCheckbox.checked
